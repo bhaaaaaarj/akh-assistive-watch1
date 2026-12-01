@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#102b46">
+<title>AKH | Smart Assistive Watch</title>
+<style>
+:root{--navy:#102b46;--blue:#1769aa;--ink:#142536;--muted:#607487;--bg:#f3f7fb}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);font-family:system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif;color:var(--ink)}
+header{background:linear-gradient(135deg,#102b46,#1769aa);color:white;padding:26px 18px 30px;text-align:center}
+header .tag{font-size:12px;letter-spacing:2px;font-weight:700;opacity:.8}h1{margin:7px 0 5px;font-size:clamp(27px,6vw,38px)}header p{margin:0;color:#d9ecfb}
+main{width:min(680px,calc(100% - 28px));margin:-15px auto 30px}
+.card{background:white;border-radius:20px;padding:20px;margin:14px 0;box-shadow:0 8px 25px #173b5910}
+.status{display:flex;align-items:center;gap:10px;font-weight:700}.dot{width:11px;height:11px;border-radius:50%;background:#9aa9b5}.dot.on{background:#18a66b;box-shadow:0 0 0 5px #18a66b20}
+button{border:0;border-radius:13px;padding:15px 18px;font-size:16px;font-weight:750;cursor:pointer;width:100%;margin-top:10px}
+.primary{background:var(--blue);color:white}.secondary{background:#e8f2fa;color:var(--navy)}button:disabled{opacity:.5;cursor:not-allowed}
+.reading{background:linear-gradient(145deg,#eaf7ff,#f6fbff);text-align:center;padding:24px 12px}.small{font-size:13px;color:var(--muted);font-weight:700;letter-spacing:1px}.distance{font-size:clamp(55px,15vw,78px);font-weight:850;line-height:1.15;color:var(--navy);margin:8px 0}.unit{font-size:20px;color:var(--muted)}
+.message{font-size:18px;font-weight:750;margin-top:12px}.hint{font-size:13px;color:var(--muted);line-height:1.5;margin:10px 0 0}
+.row{display:flex;align-items:center;justify-content:space-between;gap:12px}.switch{width:24px;height:24px;accent-color:var(--blue)}
+.log{min-height:42px;padding:12px;border-radius:10px;background:#f4f7fa;color:#526579;font-size:14px;overflow-wrap:anywhere}
+.danger{background:#fff0f0;border:2px solid #d33;color:#a51e1e;animation:pulse 1s infinite}
+@keyframes pulse{50%{box-shadow:0 0 0 6px #d33a2420}}
+footer{text-align:center;color:#718294;font-size:12px;padding:4px 20px 25px}
+</style>
+</head>
+<body>
+<header><div class="tag">AKH • ASSISTIVE TECHNOLOGY</div><h1>Smart Assistive Watch</h1><p>Obstacle detection with voice guidance</p></header>
+<main>
+<section class="card">
+ <div class="status"><span id="dot" class="dot"></span><span id="status">Not connected</span></div>
+ <button id="connect" class="primary">Connect to ESP32</button>
+ <button id="disconnect" class="secondary" disabled>Disconnect</button>
+ <p class="hint">Open this page in Chrome on Android over HTTPS. Turn on Bluetooth and choose <b>AKH_Assistive_Watch</b>.</p>
+</section>
+<section class="card reading" id="readingCard">
+ <div class="small">LIVE OBSTACLE DISTANCE</div>
+ <div><span id="distance" class="distance">--</span> <span class="unit">cm</span></div>
+ <div id="message" class="message">Waiting for sensor data</div>
+ <p class="hint">Readings are expected about every 1.5 seconds.</p>
+</section>
+<section class="card">
+ <div class="row"><strong>Voice announcements</strong><input id="voice" class="switch" type="checkbox" checked aria-label="Enable voice announcements"></div>
+ <button id="test" class="secondary">Test voice</button>
+ <button id="testAlarm" class="secondary">Test danger alarm (3 seconds)</button>
+ <p class="hint">The alarm and spoken warnings come from your phone speaker. Tap a test button once after opening the page to enable audio.</p>
+</section>
+<section class="card">
+ <strong>Latest Bluetooth message</strong>
+ <div id="last" class="log" style="margin-top:10px">No data received yet.</div>
+ <p class="hint">This website matches the BLE service and characteristic UUIDs in the ESP32 code.</p>
+</section>
+</main>
+<footer>AKH Smart Assistive Watch • Prototype only — not a replacement for a mobility aid</footer>
+<script>
+const SERVICE='6e400001-b5a3-f393-e0a9-e50e24dcca9e';
+const TX='6e400003-b5a3-f393-e0a9-e50e24dcca9e';
+let device=null, characteristic=null, buffer='', alarmContext=null, alarmOsc=null, alarmGain=null;
+let lastVoiceKey='', lastVoiceAt=0, lastDistanceAt=0;
+const $=id=>document.getElementById(id);
+
+function setStatus(text,connected=false){
+ $('status').textContent=text;$('dot').classList.toggle('on',connected);
+ $('connect').disabled=connected;$('disconnect').disabled=!connected;
+}
+function speak(text,key=text){
+ if(!$('voice').checked || !('speechSynthesis' in window)) return;
+ const now=Date.now();
+ if(key===lastVoiceKey && now-lastVoiceAt<5000)return;
+ lastVoiceKey=key;lastVoiceAt=now;
+ speechSynthesis.cancel();
+ const u=new SpeechSynthesisUtterance(text);u.rate=0.88;u.lang='en-IN';speechSynthesis.speak(u);
+}
+async function startAlarm(){
+ try{
+  if(!alarmContext){
+   const AudioCtx=window.AudioContext||window.webkitAudioContext;
+   if(!AudioCtx)return;
+   alarmContext=new AudioCtx();
+  }
+  await alarmContext.resume();
+  if(alarmOsc)return;
+  alarmOsc=alarmContext.createOscillator();
+  alarmGain=alarmContext.createGain();
+  alarmOsc.type='sawtooth';
+  alarmOsc.frequency.value=880;
+  alarmGain.gain.value=0.0001;
+  alarmOsc.connect(alarmGain);alarmGain.connect(alarmContext.destination);
+  alarmOsc.start();
+  const now=alarmContext.currentTime;
+  alarmGain.gain.setValueAtTime(0.0001,now);
+  alarmGain.gain.exponentialRampToValueAtTime(0.12,now+0.08);
+  // Repeating two-tone siren-like sweep while danger persists.
+  const lfo=alarmContext.createOscillator(), depth=alarmContext.createGain();
+  lfo.frequency.value=1.5;depth.gain.value=260;
+  lfo.connect(depth);depth.connect(alarmOsc.frequency);lfo.start();
+  alarmOsc._lfo=lfo;
+  $('readingCard').classList.add('danger');
+ }catch(e){console.log('Alarm audio unavailable',e);}
+}
+function stopAlarm(){
+ if(alarmOsc){
+  try{alarmOsc._lfo?.stop();alarmOsc.stop();}catch(e){}
+  alarmOsc.disconnect();alarmOsc=null;alarmGain=null;
+ }
+ $('readingCard').classList.remove('danger');
+}
+function handleLine(line){
+ line=line.trim();if(!line)return;
+ $('last').textContent=line;
+ if(/^no reading/i.test(line)){
+  $('message').textContent='No sensor reading — check sensor';
+  return;
+ }
+ const m=line.match(/(?:distance\s*[:=]\s*)?(\d+(?:\.\d+)?)\s*cm/i);
+ if(!m)return;
+ const cm=Number(m[1]);$('distance').textContent=cm.toFixed(1);
+ lastDistanceAt=Date.now();
+ if(cm<=20){
+  $('message').textContent='DANGER — obstacle very close';
+  startAlarm();
+  speak(`STOP. Danger. Object very close, ${Math.round(cm)} centimetres.`, 'danger');
+ }else{
+  stopAlarm();
+  if(cm<=50){
+   $('message').textContent='WARNING — obstacle nearby';
+   speak(`Warning. Object nearby, ${Math.round(cm)} centimetres.`, 'warning');
+  }else if(cm<=100){
+   $('message').textContent='CAUTION — object ahead';
+   speak(`Caution. Object ahead, ${Math.round(cm)} centimetres.`, 'caution');
+  }else{
+   $('message').textContent='Object detected';
+   // Do not speak every normal reading; only update the display.
+  }
+ }
+}
+function onValue(event){
+ const bytes=new Uint8Array(event.target.value.buffer);
+ buffer+=new TextDecoder().decode(bytes);
+ const lines=buffer.split(/\r?\n/);buffer=lines.pop()||'';
+ lines.forEach(handleLine);
+}
+async function connect(){
+ if(!navigator.bluetooth){alert('Web Bluetooth is not available here. Open this page in Chrome on Android using an HTTPS website link.');return;}
+ try{
+  setStatus('Choose your ESP32…');
+  device=await navigator.bluetooth.requestDevice({filters:[{services:[SERVICE]}]});
+  device.addEventListener('gattserverdisconnected',()=>{stopAlarm();setStatus('Disconnected');characteristic=null;});
+  const server=await device.gatt.connect();
+  const service=await server.getPrimaryService(SERVICE);
+  characteristic=await service.getCharacteristic(TX);
+  await characteristic.startNotifications();
+  characteristic.addEventListener('characteristicvaluechanged',onValue);
+  setStatus('Connected to '+(device.name||'ESP32'),true);
+ }catch(e){setStatus('Not connected');if(e.name!=='NotFoundError')alert('Connection failed: '+e.message);}
+}
+async function disconnect(){
+ stopAlarm();
+ try{if(device?.gatt.connected)device.gatt.disconnect();}catch(e){}
+ setStatus('Disconnected');
+}
+$('connect').addEventListener('click',connect);
+$('disconnect').addEventListener('click',disconnect);
+$('test').addEventListener('click',()=>speak('AKH Smart Assistive Watch. Voice guidance is working.','test'));
+$('testAlarm').addEventListener('click',async()=>{
+ await startAlarm();setTimeout(stopAlarm,3000);
+});
+</script>
+</body></html>
